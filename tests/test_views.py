@@ -22,6 +22,7 @@ def _metrics():
         kp[:, i, 0], kp[:, i, 1] = x, y
     m = compute(PoseSequence(kp, 120.0, 320, 240))
     m.attack_angle_deg = -30.0    # would be flagged as chopping down
+    m.attack_angle_range = (-30.0, -30.0)  # and contact timing doesn't change that
     m.max_separation = 40.0       # would pass as a good hip lead
     m.sequence_ok = True
     m.head_drift_ratio = 2.0      # would be flagged as excess head movement

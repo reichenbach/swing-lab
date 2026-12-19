@@ -98,7 +98,7 @@ def analyze_video(video: str, out_dir: str, *, pose_model: str = "yolo11n-pose.p
         bat_track, ball_track = tracker.track(video, seq.n_frames)
 
     m = compute(seq, contact_frame=contact_frame,
-                bat_track=bat_track, ball_track=ball_track)
+                bat_track=bat_track, ball_track=ball_track, view=view)
     warning = detection_warning(detected)
     findings = gate_findings(diagnose(m, view=view), warning)
 

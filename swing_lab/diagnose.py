@@ -101,8 +101,28 @@ def diagnose(m: SwingMetrics, t: dict | None = None,
         ))
 
     # 2) Attack angle -> pop-up vs rollover ---------------------------------
+    # The hands climb quickly through contact, so a few frames' error in the contact
+    # estimate can flip the verdict. Only judge when every plausible frame agrees.
     aa = m.attack_angle_deg
-    if aa > t["uppercut_deg"]:
+
+    def zone(angle):
+        return (angle > t["uppercut_deg"]) - (angle < t["chop_deg"])
+
+    unsure = (m.attack_angle_range is not None
+              and len({zone(a) for a in (aa, *m.attack_angle_range)}) > 1)
+    if unsure:
+        low, high = m.attack_angle_range
+        first, last = m.contact_window
+        out.append(Finding(
+            flaw="Attack angle", severity="info", confidence="not judged",
+            evidence=(
+                f"Hand-path angle runs from {low:+.0f} to {high:+.0f}deg across the "
+                f"frames where contact could be ({first}-{last}), too wide to call. "
+                "Find the contact frame in the video and set it with --contact-frame."
+            ),
+            drill="",
+        ))
+    elif aa > t["uppercut_deg"]:
         out.append(Finding(
             flaw="Steep uppercut (pop-up / under-the-ball risk)",
             severity="flag", confidence="medium",

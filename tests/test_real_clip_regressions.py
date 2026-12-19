@@ -9,7 +9,8 @@ from __future__ import annotations
 
 import numpy as np
 
-from swing_lab.metrics import _first_major_peak, compute
+from swing_lab.diagnose import diagnose
+from swing_lab.metrics import _contact_from_hands, _first_major_peak, compute
 from swing_lab.pose import (
     L_HIP, L_SHOULDER, L_WRIST, NOSE, R_HIP, R_SHOULDER, R_WRIST, PoseSequence,
 )
@@ -72,7 +73,84 @@ def test_walking_off_after_the_swing_is_not_head_movement():
     assert m.head_drift_ratio < 0.1, m.head_drift_ratio
 
 
+def _side_on_speed() -> np.ndarray:
+    """Hand speed shaped like a real 240 fps side-on clip, in shoulder widths/s.
+
+    The swing peaks at 148, the ball arrives at 162-164 as the hands slow, and the
+    follow-through at 184 is much faster than the swing itself.
+    """
+    frames = [0, 120, 130, 139, 148, 154, 157, 160, 163, 169, 175, 181, 184, 187, 193, 240]
+    speed = [1, 2, 8.3, 17.6, 22.8, 20.5, 18.1, 13.3, 9.6, 8.7, 13.6, 29.3, 36.2, 27.8, 5.9, 2]
+    return np.interp(np.arange(241), frames, speed)
+
+
+def test_much_faster_follow_through_is_not_contact():
+    frame, first, last = _contact_from_hands(_side_on_speed(), 240.0, "side")
+    assert 158 <= frame <= 166, frame
+    assert first <= 162 and last >= 164 and last < 175, (first, last)
+
+
+def test_other_views_keep_the_hand_speed_peak():
+    for view in ("face", None):
+        frame, first, last = _contact_from_hands(_side_on_speed(), 240.0, view)
+        assert abs(frame - 148) <= 2, (view, frame)
+        assert first < frame < last
+
+
+def test_one_jittery_jump_is_not_the_swing():
+    speed = _side_on_speed()
+    speed[2:7] = 22.0   # a single keypoint jump, spread by the 5-frame average
+    frame, _, _ = _contact_from_hands(speed, 240.0, "side")
+    assert 158 <= frame <= 166, frame
+
+
+def _curving_hands(climb: float) -> PoseSequence:
+    """Side-on hands that follow _side_on_speed, rising by `climb` px per frame
+    for each frame past 148, up to 20 frames."""
+    seq = _pose(241)
+    x = 200 + np.cumsum(_side_on_speed()) * 70 / 240
+    rise = np.cumsum(climb * np.clip(np.arange(241) - 148, 0, 20))
+    for w, off in ((L_WRIST, 0), (R_WRIST, 4)):
+        seq.keypoints[:, w, 0] = x
+        seq.keypoints[:, w, 1] = 300 + off - rise
+    return PoseSequence(seq.keypoints, 240.0, 640, 480)
+
+
+def _attack(m, view="side"):
+    return next(f for f in diagnose(m, view=view)
+                if f.flaw.startswith(("Attack", "Steep", "Chopping")))
+
+
+def test_attack_angle_is_not_judged_when_contact_is_too_uncertain():
+    seq = _curving_hands(0.12)
+    m = compute(seq, view="side")
+    low, high = m.attack_angle_range
+    assert low < 28 < high, (low, high)
+    f = _attack(m)
+    assert (f.severity, f.confidence, f.drill) == ("info", "not judged", ""), f
+    # Setting the frame by hand removes the doubt, so it gets a verdict again.
+    set_by_hand = compute(seq, contact_frame=163, view="side")
+    assert set_by_hand.attack_angle_range is None
+    assert _attack(set_by_hand).confidence == "medium"
+
+
+def test_attack_angle_is_judged_when_every_frame_agrees():
+    m = compute(_curving_hands(0.0), view="side")
+    assert _attack(m).severity == "ok"
+
+
+def test_peak_hand_speed_ignores_the_follow_through():
+    m = compute(_curving_hands(0.0), view="side")
+    assert m.hand_speed_peak_norm < 26, m.hand_speed_peak_norm
+
+
 if __name__ == "__main__":
+    test_much_faster_follow_through_is_not_contact()
+    test_other_views_keep_the_hand_speed_peak()
+    test_one_jittery_jump_is_not_the_swing()
+    test_attack_angle_is_not_judged_when_contact_is_too_uncertain()
+    test_attack_angle_is_judged_when_every_frame_agrees()
+    test_peak_hand_speed_ignores_the_follow_through()
     test_turning_through_the_camera_stays_physically_possible()
     test_contact_uses_first_burst_not_follow_through()
     test_small_early_movement_is_not_contact()
