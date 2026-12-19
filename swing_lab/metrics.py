@@ -61,6 +61,11 @@ class SwingMetrics:
     bat_speed_peak: float = float("nan")          # px/frame (raw, scale-dependent)
     bat_speed_peak_norm: float = float("nan")     # shoulder-widths/sec (trend-safe)
     on_plane_ratio: float = float("nan")
+    # Contact estimated from the hands is only known to within a few frames. These
+    # hold the plausible [first, last] frames and the attack angle's [low, high]
+    # across them. None when contact was set by hand or found from the ball.
+    contact_window: tuple[int, int] | None = None
+    attack_angle_range: tuple[float, float] | None = None
 
 
 def _interp_nan(arr: np.ndarray) -> np.ndarray:
@@ -116,11 +121,13 @@ def _shoulder_tilt(l_sh: np.ndarray, r_sh: np.ndarray) -> np.ndarray:
     return np.degrees(np.arcsin(np.clip(d[:, 1] / widest, -1.0, 1.0)))
 
 
-def _first_major_peak(speed: np.ndarray, frac: float = 0.8) -> int:
+def _first_major_peak(speed: np.ndarray, frac: float = 0.5) -> int:
     """Index of the top of the first burst reaching `frac` of the clip's peak.
 
-    Clips often hold a second burst of similar speed as the bat comes around in
-    the follow-through. Contact belongs to the first one.
+    Clips often hold a second burst as the bat comes around in the
+    follow-through, and in the image it can be much the faster of the two: side-on,
+    the hands whip back over the shoulder across the frame. On one real clip the
+    swing reached only 63% of the follow-through. Contact belongs to the first one.
     """
     above = speed >= frac * float(np.max(speed))
     start = int(np.argmax(above))
@@ -130,9 +137,55 @@ def _first_major_peak(speed: np.ndarray, frac: float = 0.8) -> int:
     return start + int(np.argmax(speed[start : end + 1]))
 
 
+def _contact_from_hands(speed: np.ndarray, fps: float,
+                        view: str | None) -> tuple[int, int, int]:
+    """Estimate contact from hand speed alone: (frame, first, last plausible).
+
+    The hands peak and then slow down as the barrel releases through the ball.
+    Side-on, that slowdown is visible and contact falls inside it, so use the
+    frame where the hands drop to half their peak. From other angles the hands
+    also move toward the camera, which hides the slowdown, so use the peak.
+
+    Either way this is an estimate, so it comes with a window. It ends where the
+    hands fall to 40% of peak, or sooner if they speed up again. It starts at the
+    peak side-on, and at 80% of peak on the way up from other angles.
+    """
+    n = len(speed)
+    # Work on a 0.05 s average, so one jittery keypoint jump can't pass for a swing
+    # or end the slowdown early. The average is centered, so peaks don't shift.
+    speed = _smooth(speed, int(round(0.05 * fps)))
+    peak = _first_major_peak(speed)
+    top = float(speed[peak])
+    first = peak
+    while view != "side" and first > 0 and speed[first - 1] >= 0.8 * top:
+        first -= 1
+    last, half = peak, None
+    while last + 1 < n and speed[last] > 0.4 * top:
+        if speed[last + 1] > speed[last] and speed[last] < 0.8 * top:
+            break  # speeding up again: the follow-through has started
+        last += 1
+        if half is None and speed[last] <= 0.5 * top:
+            half = last
+    frame = peak
+    if view == "side":
+        frame = half if half is not None else last
+    return frame, first, last
+
+
+def _hand_path_angle(hands: np.ndarray, frame: int) -> float:
+    """Slope of the hand path through `frame`, in degrees. Positive = upward."""
+    a, b = max(0, frame - 3), min(len(hands) - 1, frame + 1)
+    dx, dy = hands[b] - hands[a]
+    # Image y grows downward, so negate dy: positive => hands rising => uppercut.
+    return float(np.degrees(np.arctan2(-dy, abs(dx) + 1e-6)))
+
+
 def compute(seq: PoseSequence, contact_frame: int | None = None,
-            bat_track=None, ball_track=None) -> SwingMetrics:
+            bat_track=None, ball_track=None, view: str | None = None) -> SwingMetrics:
     """Extract swing features.
+
+    `view` is the camera angle ("side", "face" or None). It only changes how
+    contact is estimated when there is no ball track.
 
     bat_track / ball_track are optional Phase-1 tracks (swing_lab.tracking).
     When present they sharpen the contact frame and replace the hand-path
@@ -178,18 +231,22 @@ def compute(seq: PoseSequence, contact_frame: int | None = None,
     hand_speed_norm = hand_speed / body_scale_px * seq.fps
 
     # --- contact frame ------------------------------------------------------
-    # Priority: explicit override > ball-bat proximity > peak hand speed.
-    contact_method = "hand-speed peak"
+    # Priority: explicit override > ball-bat proximity > hand speed.
+    contact_window = None
     if contact_frame is not None:
         contact_method = "manual override"
     else:
-        contact_frame = _first_major_peak(hand_speed)
+        contact_frame, first, last = _contact_from_hands(hand_speed, seq.fps, view)
+        contact_window = (first, last)
+        contact_method = "hand slowdown" if view == "side" else "hand-speed peak"
         if ball_track is not None and bat_track is not None:
             from .tracking.contact import detect_contact
 
             contact_frame, contact_method = detect_contact(
                 ball_track, bat_track, n, contact_frame
             )
+            if contact_method.startswith("ball-bat"):
+                contact_window = None  # found from the ball, not estimated
     contact_frame = int(np.clip(contact_frame, 0, n - 1))
 
     # --- kinematic sequence: when does each segment peak its angular speed? --
@@ -217,12 +274,12 @@ def compute(seq: PoseSequence, contact_frame: int | None = None,
         max_sep_frame, max_sep = 0, 0.0
 
     # --- attack angle: slope of hand path through contact (+ = upward) -------
-    a = max(0, contact_frame - 3)
-    b = min(n - 1, contact_frame + 1)
-    dx = hands[b, 0] - hands[a, 0]
-    dy = hands[b, 1] - hands[a, 1]
-    # Image y grows downward, so negate dy: positive => hands rising => uppercut.
-    attack_angle = float(np.degrees(np.arctan2(-dy, abs(dx) + 1e-6)))
+    attack_angle = _hand_path_angle(hands, contact_frame)
+    attack_range = None
+    if contact_window is not None:
+        angles = [_hand_path_angle(hands, f)
+                  for f in range(contact_window[0], contact_window[1] + 1)]
+        attack_range = (min(angles), max(angles))
 
     # --- head stability: horizontal nose travel during the swing only --------
     # Measured up to contact so walking off after the swing doesn't count.
@@ -230,7 +287,9 @@ def compute(seq: PoseSequence, contact_frame: int | None = None,
     head_drift = float((np.nanmax(swing_nose_x) - np.nanmin(swing_nose_x)) / body_scale_px)
 
     # --- trend-safe peak hand speed (shoulder-widths/sec) -------------------
-    hand_speed_peak_norm = float(np.nanmax(hand_speed_norm)) if n else 0.0
+    # Only up to contact, so a fast follow-through doesn't set the number.
+    swing_end = contact_window[1] if contact_window else contact_frame
+    hand_speed_peak_norm = float(np.nanmax(hand_speed_norm[lo : swing_end + 1])) if n else 0.0
 
     # --- shoulder tilt at contact (back-shoulder drop) ----------------------
     tilt = float(shoulder_tilt[contact_frame] - np.median(shoulder_tilt[:max(1, lo)]))
@@ -248,6 +307,7 @@ def compute(seq: PoseSequence, contact_frame: int | None = None,
         # Same normalization as hand speed: shoulder-widths/sec, trend-safe.
         bat_speed_norm = bat_speed / body_scale_px * seq.fps
         attack_angle = bm.attack_angle_deg  # true bat path beats the hand proxy
+        attack_range = None
     if ball_track is not None and getattr(ball_track, "available", False):
         ball_tracked = True
 
@@ -283,4 +343,5 @@ def compute(seq: PoseSequence, contact_frame: int | None = None,
         ball_tracked=ball_tracked, bat_attack_angle_deg=bat_attack,
         bat_angle_at_contact_deg=bat_angle_c, bat_speed_peak=bat_speed,
         bat_speed_peak_norm=bat_speed_norm, on_plane_ratio=on_plane,
+        contact_window=contact_window, attack_angle_range=attack_range,
     )

@@ -19,10 +19,12 @@ from swing_lab.web import create_app
 def _report(player):
     return {
         "video": "x.mp4", "player": player,
+        "view": "side", "detected_frac": 0.934, "smoothing": True,
         "metrics": {"contact_frame": 80, "contact_method": "hand-speed peak",
                     "attack_angle_deg": 6.0, "max_separation": -15.0,
                     "sequence_ok": 1, "bat_tracked": 0, "on_plane_ratio": None,
-                    "bat_angle_at_contact_deg": None},
+                    "bat_angle_at_contact_deg": None,
+                    "hand_speed_peak_norm": 12.34, "head_drift_ratio": 0.071},
         "findings": [{"flaw": "Steep uppercut", "severity": "flag",
                       "confidence": "medium", "evidence": "attack 30deg",
                       "drill": "high tee"}],
@@ -56,6 +58,11 @@ def test_web_routes():
     r = c.get(f"/swing/{sid}")
     assert r.status_code == 200
     assert b"Steep uppercut" in r.data and b"Coaching report" in r.data
+    page = r.data.decode()
+    assert "<td>smoothing</td><td>on</td>" in page
+    assert "<td>athlete detected</td><td>93% of frames</td>" in page
+    assert "<td>peak hand speed</td><td>12.3 sw/s</td>" in page
+    assert "<td>head drift</td><td>0.07× shoulder width</td>" in page
 
     r = c.get("/player/Alex")
     assert r.status_code == 200 and b"Progress" in r.data
@@ -94,7 +101,44 @@ def test_media_and_notes_with_relative_out_dir():
         os.chdir(previous)
 
 
+def test_report_fields_smoothing_off_and_legacy_report():
+    tmp = Path(tempfile.mkdtemp())
+    db = str(tmp / "swings.db")
+    out_dir = tmp / "swings" / "abc"
+    out_dir.mkdir(parents=True)
+
+    raw = _report("Alex")
+    raw["smoothing"] = False
+    raw["detected_frac"] = 0.5
+    raw["metrics"]["head_drift_ratio"] = 0.0
+    raw_id = library.record("Alex", "a.mp4", {"attack_angle_deg": 6.0}, db=db,
+                            created_at=1000, report=raw, out_dir=str(out_dir))
+
+    # Reports written before overlay v2 lack these keys entirely.
+    legacy = _report("Alex")
+    for key in ("smoothing", "detected_frac"):
+        del legacy[key]
+    for key in ("hand_speed_peak_norm", "head_drift_ratio"):
+        del legacy["metrics"][key]
+    legacy_id = library.record("Alex", "b.mp4", {"attack_angle_deg": 6.0}, db=db,
+                               created_at=2000, report=legacy, out_dir=str(out_dir))
+
+    c = create_app(db=db, output_root=str(tmp)).test_client()
+
+    page = c.get(f"/swing/{raw_id}").data.decode()
+    assert "<td>smoothing</td><td>off</td>" in page
+    assert "<td>athlete detected</td><td>50% of frames</td>" in page
+    assert "<td>head drift</td><td>0.00× shoulder width</td>" in page
+
+    r = c.get(f"/swing/{legacy_id}")
+    assert r.status_code == 200
+    page = r.data.decode()
+    for label in ("smoothing", "athlete detected", "peak hand speed", "head drift"):
+        assert f"<td>{label}</td><td>not recorded</td>" in page, label
+
+
 if __name__ == "__main__":
     test_web_routes()
     test_media_and_notes_with_relative_out_dir()
+    test_report_fields_smoothing_off_and_legacy_report()
     print("\nAll web checks passed.")

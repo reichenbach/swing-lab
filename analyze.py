@@ -90,6 +90,9 @@ def main() -> None:
     print("=" * 64)
     print(f"  contact frame ~{m.contact_frame}  ({m.contact_frame / m.fps:.2f}s)  "
           f"[{m.contact_method}]")
+    if m.contact_window:
+        print(f"  contact range  {m.contact_window[0]}-{m.contact_window[1]} "
+              "(estimated; set the exact frame with --contact-frame)")
     print(f"  attack angle   {m.attack_angle_deg:+.0f}deg   "
           f"max separation {m.max_separation:+.0f}deg   "
           f"sequence_ok={m.sequence_ok}")

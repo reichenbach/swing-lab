@@ -113,7 +113,7 @@ head steadies without blunting hand speed through contact. Details are in
 - Kinematic sequence: whether pelvis, torso, and hands peak in that order
 - Attack angle from a hand-path proxy (side-on)
 - Back-shoulder drop and head drift
-- Estimated contact frame, from peak hand speed
+- Estimated contact frame, from hand speed, with the range of frames it could be
 - Hand speed in shoulder-widths per second, which stays comparable across camera
   distances and frame rates
 
@@ -131,8 +131,11 @@ inches or mph, because a single uncalibrated camera can't measure them.
   their own baseline, not lab-grade absolute numbers.
 - Camera angle isn't detected automatically, so you have to set it. Grades are
   only as good as that setting.
-- Contact is estimated from peak hand speed, which can land a few frames off.
-  Use `--contact-frame` if you know the true frame.
+- Contact is estimated from hand speed, which can land several frames off. Side-on
+  clips use the point where the hands slow down; other angles use the peak. The
+  side-on rule has been checked against one real 240 fps clip.
+- The attack angle is only graded when every frame in the contact range gives the
+  same verdict. Use `--contact-frame` if you know the true frame.
 - If the hitter is detected in under 70% of frames, the report shows a warning
   and every finding drops to low confidence. That cutoff is also uncalibrated.
 - Rollover cannot be called confidently without bat tracking. Timing against the
