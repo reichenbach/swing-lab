@@ -1,0 +1,25 @@
+{% extends "base.html" %}
+{% block title %}Processing — {{ job.player }}{% endblock %}
+{% block head %}{% if job.status != "error" %}<meta http-equiv="refresh" content="10">{% endif %}{% endblock %}
+{% block content %}
+<section class="card">
+  {% if job.status == "error" %}
+    <h2>That clip couldn't be processed</h2>
+    <p>{{ job.error }}</p>
+    <p class="muted">Try a shorter clip of just the swing, filmed from the side.</p>
+  {% else %}
+    <h2>Processing {{ job.player }}'s swing</h2>
+    {% if job.status == "queued" and ahead %}
+      <p>Waiting for {{ ahead }} clip{{ '' if ahead == 1 else 's' }} ahead of it.</p>
+    {% elif job.status == "queued" %}
+      <p>Starting now.</p>
+    {% else %}
+      <p>Finding the body in every frame.</p>
+    {% endif %}
+    <p class="muted">This page checks again every 10 seconds and opens the report when
+      it's ready. It can take a few minutes. You can close it and find the swing
+      under Recent swings later.</p>
+  {% endif %}
+  <p><a class="back" href="{{ url_for('index') }}">Back to all swings</a></p>
+</section>
+{% endblock %}

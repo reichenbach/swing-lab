@@ -3,13 +3,14 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>{% block title %}swing_lab{% endblock %}</title>
+  <title>{% block title %}{{ site_name }}{% endblock %}</title>
+  {% block head %}{% endblock %}
   <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}">
 </head>
 <body>
   <header>
-    <a class="brand" href="{{ url_for('index') }}">⚾ swing_lab</a>
-    <span class="tag">local team hitting lab</span>
+    <a class="brand" href="{{ url_for('index') }}">⚾ {{ site_name }}</a>
+    <span class="tag">{{ site_tag }}</span>
   </header>
   <main>
     {% with messages = get_flashed_messages() %}
@@ -19,6 +20,6 @@
     {% endwith %}
     {% block content %}{% endblock %}
   </main>
-  <footer>swing_lab — runs on your machine. Numbers are coaching aids, not lab-grade.</footer>
+  <footer>{{ site_name }} - numbers are coaching aids, not lab-grade.</footer>
 </body>
 </html>
