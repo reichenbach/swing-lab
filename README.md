@@ -89,6 +89,14 @@ checks back every 10 seconds. Optional settings:
   far faster than the default PyTorch model.
 - `SWING_LAB_SITE_NAME` and `SWING_LAB_SITE_TAG`: the name and tagline in the
   header (default "DugoutCam" and "team hitting lab").
+- `SWING_LAB_NOTIFY_URL` and `SWING_LAB_NOTIFY_TOKEN`: when a clip finishes or
+  fails, POST a JSON notice (`subject`, `text`, `event`, `player`, `uploader`,
+  `swing_id`) to this URL with the token as a bearer token. Point it at
+  anything that turns a webhook into an email or a chat message.
+- `SWING_LAB_PUBLIC_URL`: base address for links in notices. Defaults to the
+  address the upload came in on.
+
+Each swing page also links to the original uploaded clip.
 
 If you host it for others, put it behind a login proxy. The app has none of its
 own.

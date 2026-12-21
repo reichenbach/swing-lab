@@ -13,6 +13,7 @@
   <section class="card">
     <h3>Video</h3>
     <video controls src="{{ url_for('media', swing_id=row.id, filename='annotated.mp4') }}"></video>
+    {% if row.video %}<p class="muted"><a href="{{ url_for('original', swing_id=row.id) }}">Original clip</a></p>{% endif %}
   </section>
   <section class="card">
     <h3>Metrics</h3>
