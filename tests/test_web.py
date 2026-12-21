@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import os
 import tempfile
+import time
 from pathlib import Path
 
 from swing_lab import library
@@ -235,6 +236,80 @@ def test_site_name_setting():
         del os.environ["SWING_LAB_SITE_NAME"], os.environ["SWING_LAB_SITE_TAG"]
 
 
+def test_email_notice_on_finish():
+    import http.server
+    import io
+    import json as _json
+    import threading
+    import types
+    from swing_lab.web import app as webapp
+
+    got = []
+
+    class Hook(http.server.BaseHTTPRequestHandler):
+        def do_POST(self):
+            n = int(self.headers["Content-Length"])
+            assert self.headers["User-Agent"] == "swing-lab-notify/1"
+            got.append((self.headers.get("Authorization"), _json.loads(self.rfile.read(n))))
+            self.send_response(200)
+            self.end_headers()
+
+        def log_message(self, *a):
+            pass
+
+    srv = http.server.HTTPServer(("127.0.0.1", 0), Hook)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+
+    def fake_analyze(video, out_dir, **kw):
+        Path(out_dir).mkdir(parents=True, exist_ok=True)
+        metrics = types.SimpleNamespace(**{k: None for k in library.SCALARS})
+        return types.SimpleNamespace(metrics=metrics, report=_report("Sam"))
+
+    env = {"SWING_LAB_NOTIFY_URL": f"http://127.0.0.1:{srv.server_port}/",
+           "SWING_LAB_NOTIFY_TOKEN": "t0k", "SWING_LAB_PUBLIC_URL": "https://pitch.example/",
+           "SWING_LAB_SITE_NAME": "DugoutCam Pitch"}
+    real = webapp.analyze_video
+    webapp.analyze_video = fake_analyze
+    os.environ.update(env)
+    try:
+        tmp = Path(tempfile.mkdtemp())
+        c = create_app(db=str(tmp / "s.db"), output_root=str(tmp / "out")).test_client()
+        r = c.post("/upload", data={"player": "Sam", "video": (io.BytesIO(b"origbytes"), "clip.mov")},
+                   content_type="multipart/form-data",
+                   headers={"Cf-Access-Authenticated-User-Email": "coach@example.com"})
+        r = _wait_for(c, r.headers["Location"])
+        sid = r.headers["Location"].rsplit("/", 1)[1]
+        for _ in range(100):
+            if got:
+                break
+            time.sleep(0.05)
+        auth, notice = got[0]
+        assert auth == "Bearer t0k"
+        assert notice["event"] == "done" and notice["uploader"] == "coach@example.com"
+        assert notice["subject"] == "DugoutCam Pitch: new clip for Sam is ready"
+        text = notice["text"]
+        assert "coach@example.com uploaded a clip for Sam" in text
+        assert "Steep uppercut (flag, medium): attack 30deg" in text
+        assert f"https://pitch.example/swing/{sid}" in text
+        assert f"https://pitch.example/original/{sid}" in text
+        assert c.get(f"/original/{sid}").data == b"origbytes"
+        assert b"Original clip" in c.get(f"/swing/{sid}").data
+        assert c.get("/original/999").status_code == 404
+    finally:
+        webapp.analyze_video = real
+        for k in env:
+            del os.environ[k]
+        srv.shutdown()
+
+
+def test_failure_notice_text():
+    from swing_lab.web.app import compose_notice
+    n = compose_notice("DugoutCam", {"status": "error", "player": "Lee",
+                                     "error": "RuntimeError: no person found"}, None, "")
+    assert n["subject"] == "DugoutCam: clip for Lee couldn't be processed"
+    assert "someone uploaded a clip for Lee" in n["text"] and "no person found" in n["text"]
+
+
 def test_pose_model_setting():
     tmp = Path(tempfile.mkdtemp())
     os.environ.pop("SWING_LAB_POSE_MODEL", None)
@@ -252,6 +327,8 @@ if __name__ == "__main__":
     test_failed_processing_shows_error()
     test_pose_model_setting()
     test_site_name_setting()
+    test_email_notice_on_finish()
+    test_failure_notice_text()
     test_web_routes()
     test_media_and_notes_with_relative_out_dir()
     test_report_fields_smoothing_off_and_legacy_report()

@@ -9,17 +9,19 @@ still waiting, but finished swings are already in the library.
 
 from __future__ import annotations
 
+import json
 import os
 import secrets
 import threading
 import time
+import urllib.request
 import uuid
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 from flask import (
     Flask, abort, flash, redirect, render_template,
-    request, send_from_directory, url_for,
+    request, send_file, send_from_directory, url_for,
 )
 
 from .. import compare, library
@@ -27,6 +29,39 @@ from ..diagnose import VIEWS
 from ..pipeline import analyze_video
 
 ALLOWED = {".mp4", ".mov", ".m4v", ".avi"}
+
+# Login proxies that pass the signed-in user's email along to the app.
+USER_HEADERS = ("Cf-Access-Authenticated-User-Email", "X-Forwarded-Email")
+
+
+def compose_notice(site: str, job: dict, row: dict | None, base: str) -> dict:
+    """Subject and plain-text body for a finished (or failed) upload."""
+    who = job.get("uploader") or "someone"
+    player = job.get("player") or "unknown player"
+    if job.get("status") != "done" or not row:
+        return {
+            "subject": f"{site}: clip for {player} couldn't be processed",
+            "text": (f"{who} uploaded a clip for {player}, but it couldn't be processed.\n\n"
+                     f"Error: {job.get('error') or 'unknown'}\n"),
+        }
+    sid = row["id"]
+    report = row.get("report") or {}
+    lines = [f"{who} uploaded a clip for {player}. It's ready.", ""]
+    if report.get("warning"):
+        lines += [f"Warning: {report['warning']}", ""]
+    findings = report.get("findings") or []
+    if findings:
+        lines.append("Findings:")
+        for f in findings:
+            lines.append(f"- {f.get('flaw')} ({f.get('severity')}, {f.get('confidence')}): "
+                         f"{f.get('evidence')}")
+        lines.append("")
+    lines += [
+        f"Full analysis: {base}/swing/{sid}",
+        f"Annotated video: {base}/media/{sid}/annotated.mp4",
+        f"Original clip: {base}/original/{sid}",
+    ]
+    return {"subject": f"{site}: new clip for {player} is ready", "text": "\n".join(lines) + "\n"}
 
 
 def create_app(db: str | None = None, output_root: str = "output",
@@ -44,6 +79,11 @@ def create_app(db: str | None = None, output_root: str = "output",
         # Shown in the header and page titles; a hosted site can set its own.
         SITE_NAME=os.environ.get("SWING_LAB_SITE_NAME") or "DugoutCam",
         SITE_TAG=os.environ.get("SWING_LAB_SITE_TAG") or "team hitting lab",
+        # Optional: POST {"subject", "text", ...} here when a clip finishes.
+        NOTIFY_URL=os.environ.get("SWING_LAB_NOTIFY_URL"),
+        NOTIFY_TOKEN=os.environ.get("SWING_LAB_NOTIFY_TOKEN"),
+        # Base for links in notices; defaults to the address the upload came in on.
+        PUBLIC_URL=os.environ.get("SWING_LAB_PUBLIC_URL"),
     )
 
     @app.context_processor
@@ -57,6 +97,26 @@ def create_app(db: str | None = None, output_root: str = "output",
     def _set(job_id: str, **fields) -> None:
         with jobs_lock:
             jobs[job_id].update(fields)
+
+    def _notify(job_id: str) -> None:
+        url = app.config["NOTIFY_URL"]
+        if not url:
+            return
+        with jobs_lock:
+            info = dict(jobs[job_id])
+        row = library.get(info["swing_id"], app.config["DB"]) if info.get("swing_id") else None
+        notice = compose_notice(app.config["SITE_NAME"], info, row, info.get("base", ""))
+        notice.update(event=info["status"], player=info.get("player"),
+                      uploader=info.get("uploader"), swing_id=info.get("swing_id"))
+        # Some hosts (Cloudflare among them) refuse Python's default user agent.
+        headers = {"Content-Type": "application/json", "User-Agent": "swing-lab-notify/1"}
+        if app.config["NOTIFY_TOKEN"]:
+            headers["Authorization"] = f"Bearer {app.config['NOTIFY_TOKEN']}"
+        req = urllib.request.Request(url, data=json.dumps(notice).encode(), headers=headers)
+        try:  # a lost notice must never break processing
+            urllib.request.urlopen(req, timeout=15).close()
+        except Exception:
+            app.logger.exception("notice for %s not sent", job_id)
 
     def _process(job_id, upath, out_dir, player, capture_fps, view):
         _set(job_id, status="running", started=time.time())
@@ -73,6 +133,7 @@ def create_app(db: str | None = None, output_root: str = "output",
         except Exception as exc:  # shown on the job page instead of a dead thread
             app.logger.exception("processing %s failed", job_id)
             _set(job_id, status="error", error=f"{type(exc).__name__}: {exc}")
+        _notify(job_id)
 
     @app.route("/")
     def index():
@@ -113,7 +174,12 @@ def create_app(db: str | None = None, output_root: str = "output",
 
         out_dir = Path(app.config["OUTPUT_ROOT"]) / "swings" / sid
         with jobs_lock:
-            jobs[sid] = {"status": "queued", "player": player, "created": time.time()}
+            jobs[sid] = {
+                "status": "queued", "player": player, "created": time.time(),
+                "uploader": next((request.headers[h] for h in USER_HEADERS
+                                  if request.headers.get(h)), None),
+                "base": (app.config["PUBLIC_URL"] or request.host_url).rstrip("/"),
+            }
         worker.submit(_process, sid, upath, out_dir, player, capture_fps, view)
         return redirect(url_for("job", job_id=sid))
 
@@ -156,6 +222,13 @@ def create_app(db: str | None = None, output_root: str = "output",
         # Flask resolves relative paths against the package, not the working
         # directory, and uploads store a relative out_dir.
         return send_from_directory(Path(row["out_dir"]).resolve(), filename)
+
+    @app.route("/original/<int:swing_id>")
+    def original(swing_id: int):
+        row = library.get(swing_id, app.config["DB"])
+        if not row or not row.get("video") or not Path(row["video"]).is_file():
+            abort(404)
+        return send_file(Path(row["video"]).resolve(), conditional=True)
 
     @app.template_filter("ts")
     def _ts(value):
