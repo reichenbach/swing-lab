@@ -81,6 +81,18 @@ PYTHONPATH=. .venv/bin/python serve.py
 Results go to `output/<videoname>/`. Videos, outputs, weights, and the player
 database are gitignored.
 
+Uploads in the web app process in the background, one at a time, and the page
+checks back every 10 seconds. Optional settings:
+
+- `SWING_LAB_POSE_MODEL`: pose model to load. On older CPUs without AVX2, an
+  OpenVINO export (`yolo export model=yolo11n-pose.pt format=openvino`) runs
+  far faster than the default PyTorch model.
+- `SWING_LAB_SITE_NAME` and `SWING_LAB_SITE_TAG`: the name and tagline in the
+  header (default "DugoutCam" and "team hitting lab").
+
+If you host it for others, put it behind a login proxy. The app has none of its
+own.
+
 **Frame rate matters.** Exported phone slow motion often reports 30 fps while
 capturing at 120 or 240, which corrupts every time-based number. Pass `--fps` or
 choose the rate on the upload form.

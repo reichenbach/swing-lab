@@ -137,7 +137,121 @@ def test_report_fields_smoothing_off_and_legacy_report():
         assert f"<td>{label}</td><td>not recorded</td>" in page, label
 
 
+def _wait_for(c, url, timeout=10):
+    import time
+    end = time.time() + timeout
+    while time.time() < end:
+        r = c.get(url)
+        if r.status_code != 200 or b'http-equiv="refresh"' not in r.data:
+            return r
+        time.sleep(0.05)
+    raise AssertionError(f"{url} still processing after {timeout}s")
+
+
+def test_upload_processes_in_background(monkeypatch=None):
+    import io
+    import threading
+    import types
+    from swing_lab.web import app as webapp
+
+    tmp = Path(tempfile.mkdtemp())
+    release = threading.Event()
+    seen = {}
+
+    def fake_analyze(video, out_dir, **kw):
+        seen.update(kw)
+        release.wait(5)
+        Path(out_dir).mkdir(parents=True, exist_ok=True)
+        rep = _report("Sam")
+        metrics = types.SimpleNamespace(**{k: None for k in library.SCALARS})
+        metrics.attack_angle_deg = 5.0
+        return types.SimpleNamespace(metrics=metrics, report=rep)
+
+    real = webapp.analyze_video
+    webapp.analyze_video = fake_analyze
+    try:
+        app = create_app(db=str(tmp / "s.db"), output_root=str(tmp / "out"),
+                         pose_model="custom_openvino_model/")
+        c = app.test_client()
+        r = c.post("/upload", data={"player": "Sam", "view": "side",
+                                    "video": (io.BytesIO(b"fake"), "clip.mov")},
+                   content_type="multipart/form-data")
+        assert r.status_code == 302 and "/job/" in r.headers["Location"]
+        job_url = r.headers["Location"]
+
+        # The upload answered before analysis finished: the job page says so
+        # and refreshes itself.
+        page = c.get(job_url)
+        assert page.status_code == 200
+        assert b"Processing Sam" in page.data and b'http-equiv="refresh"' in page.data
+
+        release.set()
+        r = _wait_for(c, job_url)
+        assert r.status_code == 302 and "/swing/" in r.headers["Location"]
+        assert seen["pose_model"] == "custom_openvino_model/"
+        assert seen["view"] == "side"
+        swing = c.get(r.headers["Location"])
+        assert swing.status_code == 200 and b"Sam" in swing.data
+        assert c.get("/job/nope").status_code == 404
+    finally:
+        webapp.analyze_video = real
+
+
+def test_failed_processing_shows_error():
+    import io
+    from swing_lab.web import app as webapp
+
+    def broken(video, out_dir, **kw):
+        raise RuntimeError("no person found")
+
+    real = webapp.analyze_video
+    webapp.analyze_video = broken
+    try:
+        tmp = Path(tempfile.mkdtemp())
+        c = create_app(db=str(tmp / "s.db"), output_root=str(tmp / "out")).test_client()
+        r = c.post("/upload", data={"player": "Sam",
+                                    "video": (io.BytesIO(b"fake"), "clip.mp4")},
+                   content_type="multipart/form-data")
+        page = _wait_for(c, r.headers["Location"])
+        assert page.status_code == 200
+        assert b"couldn't be processed" in page.data and b"no person found" in page.data
+        assert b'http-equiv="refresh"' not in page.data
+    finally:
+        webapp.analyze_video = real
+
+
+def test_site_name_setting():
+    tmp = Path(tempfile.mkdtemp())
+    for k in ("SWING_LAB_SITE_NAME", "SWING_LAB_SITE_TAG"):
+        os.environ.pop(k, None)
+    page = create_app(db=str(tmp / "s.db"), output_root=str(tmp)).test_client().get("/").data
+    assert b"DugoutCam" in page and b"team hitting lab" in page
+    os.environ["SWING_LAB_SITE_NAME"] = "DugoutCam Pitch"
+    os.environ["SWING_LAB_SITE_TAG"] = "pitching video"
+    try:
+        page = create_app(db=str(tmp / "p.db"), output_root=str(tmp)).test_client().get("/").data
+        assert b"DugoutCam Pitch" in page and b"pitching video" in page
+    finally:
+        del os.environ["SWING_LAB_SITE_NAME"], os.environ["SWING_LAB_SITE_TAG"]
+
+
+def test_pose_model_setting():
+    tmp = Path(tempfile.mkdtemp())
+    os.environ.pop("SWING_LAB_POSE_MODEL", None)
+    assert create_app(db=str(tmp / "a.db")).config["POSE_MODEL"] == "yolo11n-pose.pt"
+    os.environ["SWING_LAB_POSE_MODEL"] = "m_openvino_model/"
+    try:
+        assert create_app(db=str(tmp / "a.db")).config["POSE_MODEL"] == "m_openvino_model/"
+        assert create_app(db=str(tmp / "a.db"), pose_model="x.pt").config["POSE_MODEL"] == "x.pt"
+    finally:
+        del os.environ["SWING_LAB_POSE_MODEL"]
+
+
 if __name__ == "__main__":
+    test_upload_processes_in_background()
+    test_failed_processing_shows_error()
+    test_pose_model_setting()
+    test_site_name_setting()
     test_web_routes()
     test_media_and_notes_with_relative_out_dir()
     test_report_fields_smoothing_off_and_legacy_report()
